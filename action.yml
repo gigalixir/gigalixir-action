@@ -129,7 +129,7 @@ outputs:
   app_url:
     description: 'The URL of the deployed app'
   database_url:
-    description: 'The DATABASE_URL if a database was created'
+    description: 'Deprecated: the value is masked and not usable. Read DATABASE_URL from inside the app instead.'
 
 runs:
   using: 'node20'
