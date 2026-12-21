@@ -1299,6 +1299,89 @@ describe('Gigalixir Deploy Action', () => {
     })
   })
 
+  describe('create action database_url output', () => {
+    function mockHttpsResponses(
+      responses: { statusCode: number; body: string }[]
+    ): void {
+      const https = require('https')
+      let callIndex = 0
+      https.request.mockImplementation(
+        (
+          _options: unknown,
+          callback: (res: {
+            statusCode: number
+            on: (event: string, cb: (data?: string) => void) => void
+          }) => void
+        ) => {
+          const response =
+            responses[callIndex] || responses[responses.length - 1]
+          callIndex++
+          const res = {
+            statusCode: response.statusCode,
+            on: jest.fn((event: string, cb: (data?: string) => void) => {
+              if (event === 'data') cb(response.body)
+              if (event === 'end') cb()
+            })
+          }
+          callback(res)
+          return {
+            on: jest.fn(),
+            write: jest.fn(),
+            end: jest.fn()
+          }
+        }
+      )
+    }
+
+    function mockCreateInputs(databaseSize: string): void {
+      mockedCore.getInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          gigalixir_email: 'test@example.com',
+          gigalixir_api_key: 'test-api-key',
+          app_name: 'test-app',
+          action: 'create',
+          database_size: databaseSize,
+          github_deployments: 'false'
+        }
+        return inputs[name] || ''
+      })
+    }
+
+    it('should warn that database_url is deprecated when it is set', async () => {
+      mockCreateInputs('free')
+      mockHttpsResponses([
+        { statusCode: 404, body: '{"errors":{"detail":"not found"}}' },
+        { statusCode: 201, body: '{}' },
+        { statusCode: 201, body: '{"data":{"url":"postgres://masked"}}' }
+      ])
+
+      await runAction()
+
+      expect(mockedCore.warning).toHaveBeenCalledWith(
+        expect.stringContaining('database_url output is deprecated')
+      )
+      expect(mockedCore.setOutput).toHaveBeenCalledWith(
+        'database_url',
+        'postgres://masked'
+      )
+    })
+
+    it('should not warn when no database url is returned', async () => {
+      mockCreateInputs('free')
+      mockHttpsResponses([
+        { statusCode: 404, body: '{"errors":{"detail":"not found"}}' },
+        { statusCode: 201, body: '{}' },
+        { statusCode: 201, body: '{"data":{}}' }
+      ])
+
+      await runAction()
+
+      expect(mockedCore.warning).not.toHaveBeenCalledWith(
+        expect.stringContaining('database_url')
+      )
+    })
+  })
+
   describe('user agent', () => {
     it('should send GigalixirGitHubAction/<package version> to the api', async () => {
       const https = require('https')

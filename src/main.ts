@@ -300,6 +300,9 @@ async function handleCreate(
       region
     )
     if (dbUrl) {
+      core.warning(
+        'The database_url output is deprecated and its value is masked, so it is no longer usable. Read DATABASE_URL from inside the app instead.'
+      )
       core.setOutput('database_url', dbUrl)
     }
     core.info('Database created successfully')

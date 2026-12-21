@@ -43,7 +43,7 @@ A GitHub Action for deploying applications to [Gigalixir](https://gigalixir.com)
 | `deploy_status` | Status of the action (`success` or `failure`) |
 | `app_name` | The name of the Gigalixir app |
 | `app_url` | The URL of the deployed app |
-| `database_url` | The DATABASE_URL if a database was created |
+| `database_url` | Deprecated: the value is masked and not usable. Read `DATABASE_URL` from inside the app instead. |
 
 ## Actions
 
