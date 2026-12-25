@@ -1420,4 +1420,248 @@ describe('Gigalixir Deploy Action', () => {
       )
     })
   })
+
+  describe('auth: oidc', () => {
+    interface Call {
+      path: string
+      headers: Record<string, string>
+    }
+    let calls: Call[]
+    let exchangeCount: number
+
+    function mockApi(expiresInMs: number[], statusBody?: unknown): void {
+      const https = require('https')
+      exchangeCount = 0
+      https.request.mockImplementation(
+        (
+          options: { path: string; headers: Record<string, string> },
+          callback: (res: {
+            statusCode: number
+            on: (event: string, cb: (data?: string) => void) => void
+          }) => void
+        ) => {
+          calls.push({ path: options.path, headers: options.headers })
+          let body = '{}'
+          if (options.path.endsWith('/builder_tokens')) {
+            const n = exchangeCount++
+            body = JSON.stringify({
+              username: `pub${n}`,
+              password: `secret${n}`,
+              expires_at: new Date(
+                Date.now() + expiresInMs[Math.min(n, expiresInMs.length - 1)]
+              ).toISOString()
+            })
+          } else if (options.path.endsWith('/status')) {
+            body = JSON.stringify(statusBody)
+          }
+          callback({
+            statusCode: 200,
+            on: jest.fn((event: string, cb: (data?: string) => void) => {
+              if (event === 'data') cb(body)
+              if (event === 'end') cb()
+            })
+          })
+          return { on: jest.fn(), write: jest.fn(), end: jest.fn() }
+        }
+      )
+    }
+
+    function setInputs(extra: Record<string, string> = {}): void {
+      mockedCore.getInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          auth: 'oidc',
+          app_name: 'test-app',
+          action: 'deploy',
+          ...extra
+        }
+        return inputs[name] || ''
+      })
+    }
+
+    beforeEach(() => {
+      calls = []
+      let n = 0
+      mockedCore.getIDToken.mockImplementation(async () => `idtoken${n++}`)
+      mockApi([600_000])
+    })
+
+    it('should not require the email or api key', async () => {
+      setInputs()
+      await runAction()
+      expect(mockedCore.setFailed).not.toHaveBeenCalled()
+      expect(mockedCore.setOutput).toHaveBeenCalledWith(
+        'deploy_status',
+        'success'
+      )
+    })
+
+    it('should exchange a fresh ID token for the gigalixir audience', async () => {
+      setInputs()
+      await runAction()
+      expect(mockedCore.getIDToken).toHaveBeenCalledWith(
+        'https://api.gigalixir.com'
+      )
+      expect(calls[0].path).toBe('/api/apps/test-app/builder_tokens')
+      expect(calls[0].headers.Authorization).toBe('Bearer idtoken0')
+    })
+
+    it('should write the returned pair to the credential store and push', async () => {
+      setInputs()
+      await runAction()
+      expect(mockedFs.writeFileSync).toHaveBeenCalledWith(
+        '.git-credentials',
+        'https://pub0:secret0@git.gigalixir.com\n',
+        { mode: 0o600 }
+      )
+      expect(mockedExec.exec).toHaveBeenCalledWith('git', [
+        'push',
+        'gigalixir',
+        'abc123:refs/heads/main',
+        '-f'
+      ])
+    })
+
+    it('should push with git subtree when app_subfolder is set', async () => {
+      setInputs({ app_subfolder: 'apps/web' })
+      await runAction()
+      expect(mockedExec.exec).toHaveBeenCalledWith('git', [
+        'subtree',
+        'push',
+        '--prefix',
+        'apps/web',
+        'gigalixir',
+        'main'
+      ])
+    })
+
+    it('should mask the ID token and the builder password', async () => {
+      setInputs()
+      await runAction()
+      expect(mockedCore.setSecret).toHaveBeenCalledWith('idtoken0')
+      expect(mockedCore.setSecret).toHaveBeenCalledWith('secret0')
+    })
+
+    it('should name id-token: write when the ID token is unavailable', async () => {
+      setInputs()
+      mockedCore.getIDToken.mockRejectedValue(new Error('no request url'))
+      await runAction()
+      expect(mockedCore.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('id-token: write')
+      )
+      expect(mockedExec.exec).not.toHaveBeenCalledWith(
+        'git',
+        expect.arrayContaining(['push'])
+      )
+    })
+
+    it('should fail on an exchange the server refuses', async () => {
+      setInputs()
+      const https = require('https')
+      https.request.mockImplementation(
+        (_o: unknown, callback: (res: unknown) => void) => {
+          callback({
+            statusCode: 401,
+            on: jest.fn((event: string, cb: (data?: string) => void) => {
+              if (event === 'data') cb('{}')
+              if (event === 'end') cb()
+            })
+          })
+          return { on: jest.fn(), write: jest.fn(), end: jest.fn() }
+        }
+      )
+      await runAction()
+      expect(mockedCore.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('refused')
+      )
+    })
+
+    it('should reject actions other than deploy', async () => {
+      setInputs({ action: 'destroy' })
+      await runAction()
+      expect(mockedCore.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('only supports action: deploy')
+      )
+      expect(mockedCore.getIDToken).not.toHaveBeenCalled()
+    })
+
+    it('should reject configs', async () => {
+      setInputs({ configs: 'A=b' })
+      await runAction()
+      expect(mockedCore.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('cannot set config')
+      )
+    })
+
+    it('should reject an unknown auth value', async () => {
+      setInputs({ auth: 'magic' })
+      await runAction()
+      expect(mockedCore.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('Invalid auth')
+      )
+    })
+
+    describe('status polling', () => {
+      const healthy = {
+        data: {
+          replicas_desired: 1,
+          pods: [
+            {
+              name: 'test-app-1',
+              sha: 'abc123',
+              status: 'Healthy',
+              version: '1'
+            }
+          ]
+        }
+      }
+
+      beforeEach(() => {
+        setInputs({ deploy_timeout: '60' })
+        mockedExec.exec.mockImplementation(
+          async (_c: string, args?: string[], options?: exec.ExecOptions) => {
+            if (args && args[0] === 'rev-parse' && options?.listeners) {
+              ;(options.listeners as { stdout?: (d: Buffer) => void }).stdout?.(
+                Buffer.from('abc123')
+              )
+            }
+            return 0
+          }
+        )
+      })
+
+      it('should poll with the builder token and not re-exchange while it is fresh', async () => {
+        mockApi([600_000], healthy)
+        await runAction()
+        const status = calls.find((c) => c.path.endsWith('/status'))
+        const expected = Buffer.from('pub0:secret0').toString('base64')
+        expect(status?.headers.Authorization).toBe(`Basic ${expected}`)
+        expect(mockedCore.getIDToken).toHaveBeenCalledTimes(1)
+      })
+
+      it('should re-exchange with a fresh ID token when under 2 minutes remain', async () => {
+        mockApi([60_000, 600_000], healthy)
+        await runAction()
+        expect(mockedCore.getIDToken).toHaveBeenCalledTimes(2)
+        const bearers = calls
+          .filter((c) => c.path.endsWith('/builder_tokens'))
+          .map((c) => c.headers.Authorization)
+        expect(bearers).toEqual(['Bearer idtoken0', 'Bearer idtoken1'])
+        const status = calls.find((c) => c.path.endsWith('/status'))
+        const expected = Buffer.from('pub1:secret1').toString('base64')
+        expect(status?.headers.Authorization).toBe(`Basic ${expected}`)
+      })
+    })
+  })
+
+  describe('auth: api_key', () => {
+    it('should default to api_key and never request an ID token', async () => {
+      await runAction()
+      expect(mockedCore.getIDToken).not.toHaveBeenCalled()
+      expect(mockedFs.writeFileSync).toHaveBeenCalledWith(
+        '.git-credentials',
+        'https://test%40example.com:test-api-key@git.gigalixir.com\n',
+        { mode: 0o600 }
+      )
+    })
+  })
 })

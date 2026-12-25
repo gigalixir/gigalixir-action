@@ -25683,6 +25683,7 @@ var __importStar = (this && this.__importStar) || (function () {
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.run = run;
+exports.exchangeOidcToken = exchangeOidcToken;
 exports.setAppConfig = setAppConfig;
 exports.waitForDeployment = waitForDeployment;
 const core = __importStar(__nccwpck_require__(7484));
@@ -25695,6 +25696,9 @@ const GIGALIXIR_API_HOST = 'api.gigalixir.com';
 // Release version from package.json; the api parses it as plain X.Y.Z (no v prefix)
 const USER_AGENT = `GigalixirGitHubAction/${package_json_1.version}`;
 const GITHUB_API_HOST = 'api.github.com';
+const OIDC_AUDIENCE = 'https://api.gigalixir.com';
+// Re-exchange when less than this much of the builder token's life remains
+const OIDC_REFRESH_WINDOW_MS = 2 * 60 * 1000;
 function getInputWithFallback(name, deprecatedName) {
     const value = core.getInput(name);
     if (value)
@@ -25707,21 +25711,45 @@ function getInputWithFallback(name, deprecatedName) {
     return '';
 }
 async function run() {
-    const email = getInputWithFallback('gigalixir_email', 'GIGALIXIR_USERNAME');
-    const apiKey = getInputWithFallback('gigalixir_api_key', 'GIGALIXIR_PASSWORD');
+    const auth = core.getInput('auth') || 'api_key';
+    if (auth !== 'api_key' && auth !== 'oidc') {
+        core.setFailed(`Invalid auth '${auth}': expected 'api_key' or 'oidc'`);
+        return;
+    }
+    const useOidc = auth === 'oidc';
+    let email = '';
+    let apiKey = '';
     const appName = getInputWithFallback('app_name', 'GIGALIXIR_APP');
     const action = (core.getInput('action') || 'deploy');
-    if (!email || !apiKey || !appName) {
-        if (!email) {
-            core.setFailed("Input required and not supplied: 'gigalixir_email'");
-        }
-        else if (!apiKey) {
-            core.setFailed("Input required and not supplied: 'gigalixir_api_key'");
-        }
-        else {
+    if (useOidc) {
+        if (!appName) {
             core.setFailed("Input required and not supplied: 'app_name'");
+            return;
         }
-        return;
+        if (action !== 'deploy') {
+            core.setFailed(`auth: oidc only supports action: deploy (got '${action}'). Use auth: api_key for other actions.`);
+            return;
+        }
+        if (core.getInput('configs') || hasConfigPrefixInputs()) {
+            core.setFailed('auth: oidc cannot set config variables. Set them with the gigalixir CLI, or use auth: api_key.');
+            return;
+        }
+    }
+    else {
+        email = getInputWithFallback('gigalixir_email', 'GIGALIXIR_USERNAME');
+        apiKey = getInputWithFallback('gigalixir_api_key', 'GIGALIXIR_PASSWORD');
+        if (!email || !apiKey || !appName) {
+            if (!email) {
+                core.setFailed("Input required and not supplied: 'gigalixir_email'");
+            }
+            else if (!apiKey) {
+                core.setFailed("Input required and not supplied: 'gigalixir_api_key'");
+            }
+            else {
+                core.setFailed("Input required and not supplied: 'app_name'");
+            }
+            return;
+        }
     }
     // Check for unsupported inputs from the original gigalixir-action
     const migrations = core.getInput('MIGRATIONS');
@@ -25737,7 +25765,8 @@ async function run() {
     const useGitHubDeployments = core.getInput('github_deployments') === 'true';
     const githubEnvironment = core.getInput('github_environment') || appName;
     // Mask the API key so it doesn't appear in logs
-    core.setSecret(apiKey);
+    if (apiKey)
+        core.setSecret(apiKey);
     const appUrl = `https://${appName}.gigalixirapp.com`;
     let deploymentId = null;
     try {
@@ -25749,9 +25778,16 @@ async function run() {
             }
         }
         const deployTimeout = parseInt(core.getInput('deploy_timeout') || '0', 10);
+        let session;
+        if (useOidc) {
+            session = await exchangeOidcToken(appName);
+            email = session.email;
+            apiKey = session.apiKey;
+        }
         switch (action) {
             case 'deploy':
-                await setAppConfig(email, apiKey, appName);
+                if (!useOidc)
+                    await setAppConfig(email, apiKey, appName);
                 await handleDeploy(email, apiKey, appName);
                 break;
             case 'create':
@@ -25776,7 +25812,7 @@ async function run() {
         if (deployTimeout > 0 &&
             (action === 'deploy' || action === 'create_deploy')) {
             const sha = await resolveGitSha(core.getInput('git_ref'));
-            await waitForDeployment(email, apiKey, appName, sha, deployTimeout);
+            await waitForDeployment(email, apiKey, appName, sha, deployTimeout, session);
         }
         core.setOutput('deploy_status', 'success');
         core.setOutput('app_name', appName);
@@ -25803,6 +25839,74 @@ async function run() {
         // Clean up credentials
         await cleanupGitCredentials();
     }
+}
+function hasConfigPrefixInputs() {
+    return Object.keys(process.env).some((k) => k.startsWith('INPUT_CONFIG_'));
+}
+// Each exchange needs its own ID token: the server accepts one use per token
+async function exchangeOidcToken(appName) {
+    let idToken;
+    try {
+        idToken = await core.getIDToken(OIDC_AUDIENCE);
+    }
+    catch (error) {
+        throw new Error("Could not get a GitHub ID token. Add 'permissions: id-token: write' to the workflow or job to use auth: oidc. " +
+            `(${error instanceof Error ? error.message : 'Unknown error'})`);
+    }
+    core.setSecret(idToken);
+    const response = await oidcExchangeRequest(appName, idToken);
+    const { username, password, expires_at: expiresAt } = response;
+    if (!username || !password || !expiresAt) {
+        throw new Error('Builder token exchange returned an unexpected response');
+    }
+    core.setSecret(password);
+    const expiresAtMs = Date.parse(expiresAt);
+    if (Number.isNaN(expiresAtMs)) {
+        throw new Error('Builder token exchange returned an invalid expires_at');
+    }
+    core.info('Exchanged GitHub ID token for a Gigalixir builder token');
+    return { email: username, apiKey: password, expiresAt: expiresAtMs };
+}
+async function oidcExchangeRequest(appName, idToken) {
+    return new Promise((resolve, reject) => {
+        const options = {
+            hostname: GIGALIXIR_API_HOST,
+            port: 443,
+            path: `/api/apps/${encodeURIComponent(appName)}/builder_tokens`,
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+                'User-Agent': USER_AGENT
+            }
+        };
+        const req = https.request(options, (res) => {
+            let data = '';
+            res.on('data', (chunk) => {
+                data += chunk;
+            });
+            res.on('end', () => {
+                if (res.statusCode === 200) {
+                    try {
+                        resolve(JSON.parse(data));
+                    }
+                    catch {
+                        reject(new Error('Builder token exchange returned invalid JSON'));
+                    }
+                }
+                else if (res.statusCode === 401) {
+                    reject(new Error(`Builder token exchange was refused for app '${appName}'. Check that the app has a GitHub trust rule matching this repository and environment or ref.`));
+                }
+                else {
+                    reject(new Error(`Builder token exchange failed: ${res.statusCode}`));
+                }
+            });
+        });
+        req.on('error', (error) => {
+            reject(new Error(`Builder token exchange error: ${error.message}`));
+        });
+        req.end();
+    });
 }
 async function setAppConfig(email, apiKey, appName) {
     const configs = {};
@@ -26162,15 +26266,24 @@ async function gigalixirApiRequest(email, apiKey, method, path, body, expectedSt
     });
 }
 // Deployment Verification
-async function waitForDeployment(email, apiKey, appName, sha, timeoutSeconds) {
+async function waitForDeployment(email, apiKey, appName, sha, timeoutSeconds, session) {
     const pollIntervalMs = 10_000;
     const startTime = Date.now();
     const timeoutMs = timeoutSeconds * 1000;
     const shortSha = sha.substring(0, 7);
     const encodedAppName = encodeURIComponent(appName);
     core.info(`Waiting for deployment rollout (sha: ${shortSha}, timeout: ${timeoutSeconds}s)...`);
+    // Swap in a fresh builder token when the current one is about to expire
+    const refreshSession = async () => {
+        if (session && session.expiresAt - Date.now() < OIDC_REFRESH_WINDOW_MS) {
+            Object.assign(session, await exchangeOidcToken(appName));
+            email = session.email;
+            apiKey = session.apiKey;
+        }
+    };
     while (Date.now() - startTime < timeoutMs) {
         try {
+            await refreshSession();
             const response = (await gigalixirApiRequest(email, apiKey, 'GET', `/api/apps/${encodedAppName}/status`));
             const pods = response.data?.pods || [];
             const replicasDesired = response.data?.replicas_desired || 0;
@@ -26193,6 +26306,7 @@ async function waitForDeployment(email, apiKey, appName, sha, timeoutSeconds) {
     // Final check: the pod may have become healthy during the last sleep interval
     let statusSummary = 'Could not retrieve final status';
     try {
+        await refreshSession();
         const response = (await gigalixirApiRequest(email, apiKey, 'GET', `/api/apps/${encodedAppName}/status`));
         const pods = response.data?.pods || [];
         const replicasDesired = response.data?.replicas_desired || 0;
