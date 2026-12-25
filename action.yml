@@ -7,6 +7,10 @@ branding:
   color: 'purple'
 
 inputs:
+  auth:
+    description: 'How to authenticate: api_key (default) uses gigalixir_email and gigalixir_api_key; oidc uses the job''s GitHub ID token and needs no Gigalixir secret. oidc only supports action: deploy, needs permissions: id-token: write, and does not run migrations or set configs.'
+    required: false
+    default: 'api_key'
   gigalixir_email:
     description: 'Your Gigalixir account email'
     required: false
